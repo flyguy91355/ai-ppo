@@ -792,15 +792,21 @@ def get_light_theme_css():
 # Initialize session state
 if 'config' not in st.session_state:
     try:
-        st.session_state.config = create_default_config()
+        # First try to load existing saved config
+        config_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "config", "config.yaml")
+        if os.path.exists(config_path):
+            logger.info(f"Loading existing configuration from {config_path}")
+            config_manager = ConfigManager()
+            st.session_state.config = config_manager.load_config(config_path)
+            logger.info("✅ Loaded saved configuration successfully")
+        else:
+            logger.info("No saved config found, creating default configuration")
+            st.session_state.config = create_default_config()
     except Exception as e:
-        logger.error(f"Failed to create default config: {e}")
+        logger.error(f"Failed to load config: {e}")
+        logger.info("Falling back to default configuration")
         # Minimal fallback config
-        st.session_state.config = {
-            'trading': {'symbols': ['AAPL', 'BTC/USDT'], 'initial_balance': 10000},
-            'ppo': {'learning_rate': 3e-4, 'n_steps': 2048},
-            'training': {'total_timesteps': 100000}
-        }
+        st.session_state.config = create_default_config()
 
 # Initialize theme state
 if 'theme' not in st.session_state:
@@ -1300,7 +1306,16 @@ def show_dashboard():
 @handle_errors
 def show_configuration():
     """Show configuration management."""
+    import os  # Explicit import to avoid scoping issues
+    
     st.title("⚙️ Configuration Management")
+    
+    # Show configuration status
+    config_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "config", "config.yaml")
+    if os.path.exists(config_path):
+        st.info("📄 **Status**: Using saved configuration from config/config.yaml")
+    else:
+        st.warning("⚠️ **Status**: Using default configuration (not saved to file yet)")
     
     # Configuration tabs
     tab1, tab2, tab3, tab4 = st.tabs(["Trading", "PPO Parameters", "Risk Management", "Data Sources"])
@@ -1507,10 +1522,21 @@ def show_configuration():
     with tab4:
         st.subheader("Data Sources")
         
+        # Get current data provider from saved config
+        current_provider = st.session_state.config.get('data_source', {}).get('provider', 'yfinance')
+        provider_options = ['yfinance', 'alphavantage', 'alpaca', 'polygon']
+        
+        # Find the index of the current provider, default to 0 if not found
+        try:
+            current_index = provider_options.index(current_provider)
+        except ValueError:
+            current_index = 0
+        
         provider = st.selectbox(
             "Data Provider",
-            options=['yfinance', 'alphavantage', 'polygon'],
-            index=0
+            options=provider_options,
+            index=current_index,
+            help="Choose your preferred data provider. Alpaca provides high-quality real-time data for stocks."
         )
         
         if provider == 'alphavantage':
@@ -1519,6 +1545,52 @@ def show_configuration():
                 type="password",
                 help="Get your free API key from https://www.alphavantage.co/support/#api-key"
             )
+        elif provider == 'alpaca':
+            # Check if Alpaca credentials are available from environment
+            import os
+            from dotenv import load_dotenv
+            load_dotenv()
+            
+            env_api_key = os.getenv('ALPACA_API_KEY')
+            env_secret_key = os.getenv('ALPACA_SECRET_KEY')
+            
+            if env_api_key and env_secret_key:
+                st.success("✅ Alpaca credentials detected from .env file!")
+                st.info(f"🔑 API Key: {env_api_key[:8]}...")  # Show first 8 chars for verification
+                
+                paper_trading = st.checkbox(
+                    "Paper Trading Mode",
+                    value=True,
+                    help="Enable paper trading (recommended for testing)"
+                )
+                
+                # Auto-configure credentials
+                alpaca_api_key = env_api_key
+                alpaca_secret_key = env_secret_key
+                
+            else:
+                st.warning("⚠️ No Alpaca credentials found in .env file")
+                st.info("💡 Add your credentials to the .env file or enter them below:")
+                
+                col1, col2 = st.columns(2)
+                with col1:
+                    alpaca_api_key = st.text_input(
+                        "Alpaca API Key",
+                        type="password",
+                        help="Get your API key from https://alpaca.markets/"
+                    )
+                with col2:
+                    alpaca_secret_key = st.text_input(
+                        "Alpaca Secret Key",
+                        type="password",
+                        help="Your Alpaca secret key"
+                    )
+                
+                paper_trading = st.checkbox(
+                    "Paper Trading Mode",
+                    value=True,
+                    help="Enable paper trading (recommended for testing)"
+                )
         elif provider == 'polygon':
             api_key = st.text_input(
                 "Polygon API Key",
@@ -1526,15 +1598,27 @@ def show_configuration():
                 help="Get your API key from https://polygon.io/"
             )
         else:
-            st.info("Yahoo Finance is free and doesn't require an API key.")
+            st.info("Yahoo Finance is free and doesn't require an API key, but has limited real-time capabilities.")
             api_key = ""
         
         if st.button("Save Data Source Configuration"):
+            # Update both data_source and tradingview for compatibility
+            st.session_state.config['data_source'] = {'provider': provider}
             st.session_state.config['tradingview'] = {'provider': provider}
-            if api_key:
-                st.session_state.config['data_providers'] = {
-                    provider: {'api_key': api_key}
+            
+            if provider == 'alpaca' and alpaca_api_key and alpaca_secret_key:
+                if 'data_providers' not in st.session_state.config:
+                    st.session_state.config['data_providers'] = {}
+                st.session_state.config['data_providers']['alpaca'] = {
+                    'api_key': alpaca_api_key,
+                    'secret_key': alpaca_secret_key,
+                    'paper': paper_trading
                 }
+            elif api_key and provider != 'yfinance':
+                if 'data_providers' not in st.session_state.config:
+                    st.session_state.config['data_providers'] = {}
+                st.session_state.config['data_providers'][provider] = {'api_key': api_key}
+            
             st.success("Data source configuration saved!")
     
     # Save all configuration to file
@@ -1547,25 +1631,34 @@ def show_configuration():
                 config_manager = ConfigManager()
                 config_manager.config = st.session_state.config
                 
-                os.makedirs("config", exist_ok=True)
-                config_manager.save_config("config/config.yaml")
+                # Use absolute path for consistency
+                config_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "config")
+                os.makedirs(config_dir, exist_ok=True)
+                config_path = os.path.join(config_dir, "config.yaml")
                 
-                st.success("Configuration saved to config/config.yaml")
+                config_manager.save_config(config_path)
+                
+                st.success(f"✅ Configuration saved to {config_path}")
+                logger.info(f"Configuration saved to {config_path}")
             except Exception as e:
-                st.error(f"Error saving configuration: {e}")
+                st.error(f"❌ Error saving configuration: {e}")
+                logger.error(f"Save error: {e}")
     
     with col2:
         if st.button("📂 Load from File", width="stretch"):
             try:
-                if os.path.exists("config/config.yaml"):
-                    config_manager = ConfigManager("config/config.yaml")
-                    st.session_state.config = config_manager.to_dict()
-                    st.success("Configuration loaded from file")
+                config_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "config", "config.yaml")
+                if os.path.exists(config_path):
+                    config_manager = ConfigManager()
+                    st.session_state.config = config_manager.load_config(config_path)
+                    st.success("✅ Configuration loaded from file")
+                    logger.info(f"Configuration loaded from {config_path}")
                     st.rerun()
                 else:
-                    st.warning("No configuration file found")
+                    st.warning("❌ No saved configuration file found")
             except Exception as e:
-                st.error(f"Error loading configuration: {e}")
+                st.error(f"❌ Error loading configuration: {e}")
+                logger.error(f"Load error: {e}")
     
     with col3:
         if st.button("🔄 Reset to Defaults", width="stretch"):
@@ -1579,10 +1672,11 @@ def show_data_analysis():
     """Show data analysis page."""
     st.title("📊 Data Analysis")
     
-    st.markdown("""
-    <div class="warning-box">
-        <strong>Note:</strong> This page shows sample data analysis. In a production environment, 
-        this would connect to your configured data sources.
+    # Check if data source is configured
+    data_source = st.session_state.config.get('data_source', {}).get('provider', 'yfinance')
+    st.markdown(f"""
+    <div class="info-box">
+        <strong>📊 Live Data Analysis</strong> - Connected to {data_source.upper()} data provider
     </div>
     """, unsafe_allow_html=True)
     
@@ -1599,33 +1693,73 @@ def show_data_analysis():
     
     if st.button("Load Data"):
         with st.spinner("Loading and analyzing data..."):
-            # This would normally load real data
-            st.info(f"Loading data for {selected_symbol} from {start_date} to {end_date}")
-            
-            # Create sample data for demonstration
-            dates = pd.date_range(start=start_date, end=end_date, freq='D')
-            np.random.seed(42)
-            
-            # Generate realistic stock price data
-            price_changes = np.random.normal(0.001, 0.02, len(dates))
-            prices = 100 * (1 + price_changes).cumprod()
-            
-            volume = np.random.normal(1000000, 200000, len(dates))
-            volume = np.abs(volume).astype(int)
-            
-            data = pd.DataFrame({
-                'Date': dates,
-                'Close': prices,
-                'Volume': volume
-            })
+            try:
+                # Get configured data source
+                data_source = st.session_state.config.get('data_source', {}).get('provider', 'yfinance')
+                st.info(f"Loading real data for {selected_symbol} from {data_source.upper()}")
+                
+                # Initialize DataClient with current configuration
+                data_client = DataClient(st.session_state.config)
+                
+                # Load real market data
+                data = data_client.get_historical_data(
+                    symbol=selected_symbol,
+                    period='1y',  # Use period instead of date range for now
+                    interval='1d'
+                )
+                
+                if data is None or data.empty:
+                    st.error(f"❌ No data found for {selected_symbol}. Please check your data source configuration.")
+                    st.info("💡 Try a different symbol (e.g., AAPL, MSFT, GOOGL) or check your API credentials.")
+                    return
+                
+                # Ensure we have the required columns
+                if 'Close' not in data.columns:
+                    st.error("❌ Data format error: 'Close' column not found")
+                    return
+                    
+                st.success(f"✅ Successfully loaded {len(data)} data points from {data_source.upper()}")
+                
+            except Exception as e:
+                st.error(f"❌ Error loading data: {str(e)}")
+                st.info("🔄 Falling back to sample data for demonstration...")
+                
+                # Fallback to sample data if real data fails
+                dates = pd.date_range(start=start_date, end=end_date, freq='D')
+                np.random.seed(42)
+                
+                # Generate realistic stock price data
+                price_changes = np.random.normal(0.001, 0.02, len(dates))
+                prices = 100 * (1 + price_changes).cumprod()
+                
+                volume = np.random.normal(1000000, 200000, len(dates))
+                volume = np.abs(volume).astype(int)
+                
+                data = pd.DataFrame({
+                    'Date': dates,
+                    'Close': prices,
+                    'Volume': volume
+                })
+                data.set_index('Date', inplace=True)
             
             # Display data
             st.subheader(f"Price Chart - {selected_symbol}")
             
             fig = go.Figure()
+            
+            # Handle both indexed and non-indexed data
+            if data.index.name == 'Date' or 'Date' in str(type(data.index)):
+                # Real data with Date index
+                x_data = data.index
+                y_data = data['Close']
+            else:
+                # Fallback sample data with Date column
+                x_data = data['Date'] if 'Date' in data.columns else data.index
+                y_data = data['Close']
+            
             fig.add_trace(go.Scatter(
-                x=data['Date'],
-                y=data['Close'],
+                x=x_data,
+                y=y_data,
                 mode='lines',
                 name='Close Price',
                 line=dict(color='#1f77b4', width=2)
@@ -1656,8 +1790,13 @@ def show_data_analysis():
                 st.metric("Volatility (Annual)", f"{volatility:.1f}%")
             
             with col4:
-                avg_volume = data['Volume'].mean()
-                st.metric("Avg Volume", f"{avg_volume:,.0f}")
+                if 'Volume' in data.columns:
+                    avg_volume = data['Volume'].mean()
+                    st.metric("Avg Volume", f"{avg_volume:,.0f}")
+                else:
+                    # Show additional price statistics if volume not available
+                    max_price = data['Close'].max()
+                    st.metric("Max Price", f"${max_price:.2f}")
 
 # Add caching for expensive operations
 @st.cache_data(ttl=10)  # Cache for 10 seconds
@@ -1992,10 +2131,12 @@ def show_training():
         
         # Data configuration
         st.markdown("**📈 Data Configuration**")
+        # Get symbols from saved configuration
+        config_symbols = st.session_state.config.get('trading', {}).get('symbols', ['AAPL', 'MSFT', 'GOOGL'])
         data_symbols = st.text_area(
             "Trading Symbols",
-            value="AAPL\nMSFT\nGOOGL",
-            help="One symbol per line"
+            value="\n".join(config_symbols),
+            help="One symbol per line - loaded from your saved configuration"
         )
         
         data_period = st.selectbox(
@@ -2020,201 +2161,236 @@ def show_training():
     if st.session_state.training_active:
         st.subheader("📊 Training Progress")
         
-        # Check if we have a subprocess running
-        if hasattr(st.session_state, 'training_process'):
-            process = st.session_state.training_process
+        # Get process reference safely
+        process = getattr(st.session_state, 'training_process', None)
+        
+        # Check if process exists and is still running
+        if process is not None:
+            try:
+                process_running = process.poll() is None
+            except (AttributeError, OSError):
+                process_running = False
+                process = None
+        else:
+            process_running = False
+        
+        if process_running:
+            # Process is still running
+            col1, col2, col3 = st.columns(3)
             
-            # Check if process is still running
-            if process.poll() is None:
-                # Process is still running
-                col1, col2, col3 = st.columns(3)
-                
-                with col1:
-                    st.metric("Status", "🔄 Training Active")
-                
-                with col2:
-                    # Calculate elapsed time
-                    import time
-                    elapsed = 0  # Initialize elapsed time
-                    if hasattr(st.session_state, 'training_start_time'):
-                        elapsed = time.time() - st.session_state.training_start_time
-                        st.metric("Elapsed Time", f"{int(elapsed//60)}:{int(elapsed%60):02d}")
-                    else:
-                        st.session_state.training_start_time = time.time()
-                        st.metric("Elapsed Time", "Starting...")
-                
-                with col3:
-                    # Try to read progress from training log file
-                    actual_progress = None
-                    debug_info = ""
-                    try:
-                        log_file = os.path.join(os.path.dirname(__file__), '..', 'logs', 'training_debug.log')
-                        if os.path.exists(log_file):
-                            with open(log_file, 'r') as f:
-                                lines = f.readlines()
+            with col1:
+                st.metric("Status", "🔄 Training Active")
+            
+            with col2:
+                # Calculate elapsed time
+                import time
+                elapsed = 0  # Initialize elapsed time
+                if hasattr(st.session_state, 'training_start_time'):
+                    elapsed = time.time() - st.session_state.training_start_time
+                    st.metric("Elapsed Time", f"{int(elapsed//60)}:{int(elapsed%60):02d}")
+                else:
+                    st.session_state.training_start_time = time.time()
+                    st.metric("Elapsed Time", "Starting...")
+            
+            with col3:
+                # Try to read progress from training log file
+                actual_progress = None
+                debug_info = ""
+                try:
+                    log_file = os.path.join(os.path.dirname(__file__), '..', 'logs', 'training_debug.log')
+                    if os.path.exists(log_file):
+                        with open(log_file, 'r') as f:
+                            lines = f.readlines()
+                            
+                        # Get training start time for this session
+                        training_start = getattr(st.session_state, 'training_start_time', time.time())
+                        
+                        # Look for progress lines after training started
+                        progress_lines = []
+                        continuous_activity = []
+                        
+                        for line in reversed(lines[-100:]):  # Check last 100 lines
+                            # Parse timestamp from log line
+                            import re
+                            timestamp_match = re.match(r'(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})', line)
+                            if timestamp_match:
+                                log_time = datetime.strptime(timestamp_match.group(1), '%Y-%m-%d %H:%M:%S')
+                                log_timestamp = log_time.timestamp()
                                 
-                            # Get training start time for this session
-                            training_start = getattr(st.session_state, 'training_start_time', time.time())
-                            
-                            # Look for progress lines after training started
-                            progress_lines = []
-                            continuous_activity = []
-                            
-                            for line in reversed(lines[-100:]):  # Check last 100 lines
-                                # Parse timestamp from log line
-                                import re
-                                timestamp_match = re.match(r'(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})', line)
-                                if timestamp_match:
-                                    log_time = datetime.strptime(timestamp_match.group(1), '%Y-%m-%d %H:%M:%S')
-                                    log_timestamp = log_time.timestamp()
+                                # Only consider logs from current training session (with buffer)
+                                if log_timestamp >= training_start - 30:  # 30 second buffer
                                     
-                                    # Only consider logs from current training session (with buffer)
-                                    if log_timestamp >= training_start - 30:  # 30 second buffer
-                                        
-                                        # Regular training progress
-                                        if 'Step' in line and '%' in line and ')' in line:
-                                            step_match = re.search(r'Step\s+(\d+)/(\d+)\s+\(\s*(\d+\.?\d*)%\)', line)
-                                            if step_match:
-                                                current_step = int(step_match.group(1))
-                                                total_steps = int(step_match.group(2))
-                                                progress_pct = float(step_match.group(3))
-                                                progress_lines.append((current_step, total_steps, progress_pct, log_timestamp))
-                                        
-                                        # Continuous training activity (saves, checkpoints, episodes)
-                                        elif any(keyword in line.lower() for keyword in ['saved model', 'checkpoint', 'episode', 'timestep']):
-                                            # Look for timestep information in continuous training
-                                            timestep_match = re.search(r'timestep[s]?\s*:?\s*(\d+)', line.lower())
-                                            episode_match = re.search(r'episode[s]?\s*:?\s*(\d+)', line.lower())
-                                            
-                                            if timestep_match:
-                                                timesteps = int(timestep_match.group(1))
-                                                continuous_activity.append(('timestep', timesteps, log_timestamp))
-                                            elif episode_match:
-                                                episodes = int(episode_match.group(1))
-                                                continuous_activity.append(('episode', episodes, log_timestamp))
-                                            else:
-                                                # General activity indicator
-                                                continuous_activity.append(('activity', 0, log_timestamp))
-                                        
-                            # Determine progress based on training mode
-                            training_mode = getattr(st.session_state, 'training_mode', 'new')
-                            
-                            if training_mode == 'continuous':
-                                # For continuous training, show activity indicators
-                                if continuous_activity:
-                                    continuous_activity.sort(key=lambda x: x[2], reverse=True)
-                                    activity_type, value, timestamp = continuous_activity[0]
+                                    # Regular training progress
+                                    if 'Step' in line and '%' in line and ')' in line:
+                                        step_match = re.search(r'Step\s+(\d+)/(\d+)\s+\(\s*(\d+\.?\d*)%\)', line)
+                                        if step_match:
+                                            current_step = int(step_match.group(1))
+                                            total_steps = int(step_match.group(2))
+                                            progress_pct = float(step_match.group(3))
+                                            progress_lines.append((current_step, total_steps, progress_pct, log_timestamp))
                                     
-                                    # Calculate time since last activity
-                                    time_since = time.time() - timestamp
-                                    if time_since < 60:  # Active within last minute
-                                        if activity_type == 'timestep':
-                                            debug_info = f"Timesteps: {value:,}"
-                                            actual_progress = min(85, (value / 50000) * 100)  # Rough progress based on timesteps
-                                        elif activity_type == 'episode':
-                                            debug_info = f"Episodes: {value:,}"
-                                            actual_progress = min(85, (value / 1000) * 100)  # Rough progress based on episodes
+                                    # Continuous training activity (saves, checkpoints, episodes)
+                                    elif any(keyword in line.lower() for keyword in ['saved model', 'checkpoint', 'episode', 'timestep']):
+                                        # Look for timestep information in continuous training
+                                        timestep_match = re.search(r'timestep[s]?\s*:?\s*(\d+)', line.lower())
+                                        episode_match = re.search(r'episode[s]?\s*:?\s*(\d+)', line.lower())
+                                        
+                                        if timestep_match:
+                                            timesteps = int(timestep_match.group(1))
+                                            continuous_activity.append(('timestep', timesteps, log_timestamp))
+                                        elif episode_match:
+                                            episodes = int(episode_match.group(1))
+                                            continuous_activity.append(('episode', episodes, log_timestamp))
                                         else:
-                                            debug_info = "Training active"
-                                            actual_progress = 50  # Show 50% for general activity
-                                    else:
-                                        debug_info = f"Last activity: {int(time_since//60)}m ago"
-                                        actual_progress = 25  # Reduced progress for older activity
-                                        
-                            else:
-                                # Regular training with step-based progress
-                                if progress_lines:
-                                    # Sort by timestamp and get the latest
-                                    progress_lines.sort(key=lambda x: x[3], reverse=True)
-                                    current_step, total_steps, progress_pct, _ = progress_lines[0]
-                                    actual_progress = progress_pct
-                                    debug_info = f"Step {current_step}/{total_steps}"
+                                            # General activity indicator
+                                            continuous_activity.append(('activity', 0, log_timestamp))
                                     
-                    except Exception as e:
-                        debug_info = f"Parse error"
-                    
-                    # Show actual progress if available, otherwise use time estimation
-                    if actual_progress is not None and actual_progress > 0:
+                        # Determine progress based on training mode
+                        training_mode = getattr(st.session_state, 'training_mode', 'new')
+                        
                         if training_mode == 'continuous':
-                            st.metric("Training Activity", f"{actual_progress:.0f}%", delta=debug_info)
+                            # For continuous training, show activity indicators
+                            if continuous_activity:
+                                continuous_activity.sort(key=lambda x: x[2], reverse=True)
+                                activity_type, value, timestamp = continuous_activity[0]
+                                
+                                # Calculate time since last activity
+                                time_since = time.time() - timestamp
+                                if time_since < 60:  # Active within last minute
+                                    if activity_type == 'timestep':
+                                        debug_info = f"Timesteps: {value:,}"
+                                        actual_progress = min(85, (value / 50000) * 100)  # Rough progress based on timesteps
+                                    elif activity_type == 'episode':
+                                        debug_info = f"Episodes: {value:,}"
+                                        actual_progress = min(85, (value / 1000) * 100)  # Rough progress based on episodes
+                                    else:
+                                        debug_info = "Training active"
+                                        actual_progress = 50  # Show 50% for general activity
+                                else:
+                                    debug_info = f"Last activity: {int(time_since//60)}m ago"
+                                    actual_progress = 25  # Reduced progress for older activity
+                                    
                         else:
-                            st.metric("Training Progress", f"{actual_progress:.1f}%", delta=debug_info)
-                        progress = actual_progress
-                    else:
-                        # Fallback to time-based estimation
-                        if elapsed > 60:  # After 1 minute, estimate progress
-                            estimated_progress = min(95, (elapsed / 3600) * 20)  # Rough estimate
-                            st.metric("Training Progress", f"~{estimated_progress:.1f}%", delta="Time estimate")
-                            progress = estimated_progress
-                        else:
-                            st.metric("Training Progress", "Starting...", delta="Initializing")
-                            progress = 0
+                            # Regular training with step-based progress
+                            if progress_lines:
+                                # Sort by timestamp and get the latest
+                                progress_lines.sort(key=lambda x: x[3], reverse=True)
+                                current_step, total_steps, progress_pct, _ = progress_lines[0]
+                                actual_progress = progress_pct
+                                debug_info = f"Step {current_step}/{total_steps}"
+                                
+                except Exception as e:
+                    debug_info = f"Parse error"
                 
-                # Progress bar
-                if training_mode == 'continuous':
-                    # For continuous training, show a pulsing or indeterminate progress indicator
-                    if progress > 0:
-                        st.progress(min(progress / 100.0, 0.85))  # Cap at 85% for continuous
+                # Show actual progress if available, otherwise use time estimation
+                if actual_progress is not None and actual_progress > 0:
+                    if training_mode == 'continuous':
+                        st.metric("Training Activity", f"{actual_progress:.0f}%", delta=debug_info)
                     else:
-                        st.progress(0.5)  # Show 50% as default for continuous training
+                        st.metric("Training Progress", f"{actual_progress:.1f}%", delta=debug_info)
+                    progress = actual_progress
                 else:
-                    # Regular training with standard progress bar
-                    st.progress(min(progress / 100.0, 0.99))  # Cap at 99% to show it's still running
-                
-                # Control buttons
-                col1, col2, col3 = st.columns([1, 1, 2])
-                
-                with col1:
-                    if st.button("⏹️ Stop Training", type="secondary"):
-                        try:
-                            process.terminate()
-                            st.session_state.training_active = False
-                            st.success("Training stopped successfully")
-                            print(f"\n{'='*60}")
-                            print("⏹️ TRAINING STOPPED BY USER")
-                            print(f"{'='*60}\n")
-                            st.rerun()
-                        except:
-                            st.error("Could not stop training process")
-                
-                with col2:
-                    if st.button("📊 Refresh Status", type="secondary"):
-                        st.rerun()
-                
-                # Console output information
-                st.info("📺 **Real-time training logs are displayed in the console/terminal where you started the GUI.** Check your terminal window to see detailed training progress!")
-                
-                # Special note for continuous training
-                if training_mode == 'continuous':
-                    st.info("♾️ **Continuous Training Mode**: This training will run indefinitely. Progress shows recent activity rather than completion percentage. Stop training manually when satisfied with results.")
-                
-                # Auto-refresh option
-                auto_refresh = st.checkbox("Auto-refresh every 10 seconds", value=True)
-                if auto_refresh:
-                    import time
-                    time.sleep(10)
-                    st.rerun()
-                
+                    # Fallback to time-based estimation
+                    if elapsed > 60:  # After 1 minute, estimate progress
+                        estimated_progress = min(95, (elapsed / 3600) * 20)  # Rough estimate
+                        st.metric("Training Progress", f"~{estimated_progress:.1f}%", delta="Time estimate")
+                        progress = estimated_progress
+                    else:
+                        st.metric("Training Progress", "Starting...", delta="Initializing")
+                        progress = 0
+            
+            # Progress bar
+            if training_mode == 'continuous':
+                # For continuous training, show a pulsing or indeterminate progress indicator
+                if progress > 0:
+                    st.progress(min(progress / 100.0, 0.85))  # Cap at 85% for continuous
+                else:
+                    st.progress(0.5)  # Show 50% as default for continuous training
             else:
-                # Process has finished
-                st.session_state.training_active = False
-                if process.returncode == 0:
-                    st.success("🎉 Training completed successfully!")
-                    print(f"\n{'='*60}")
-                    print("🎉 TRAINING COMPLETED SUCCESSFULLY!")
-                    print(f"{'='*60}\n")
-                else:
-                    st.error(f"❌ Training failed or was interrupted (Exit code: {process.returncode})")
-                    print(f"\n{'='*60}")
-                    print(f"❌ TRAINING FAILED! Exit code: {process.returncode}")
-                    print(f"{'='*60}\n")
-                
-                # Remove the finished process
-                if hasattr(st.session_state, 'training_process'):
-                    delattr(st.session_state, 'training_process')
-                
-                # Show completion message
+                # Regular training with standard progress bar
+                st.progress(min(progress / 100.0, 0.99))  # Cap at 99% to show it's still running
+            
+            # Control buttons
+            col1, col2, col3 = st.columns([1, 1, 2])
+            
+            with col1:
+                if st.button("⏹️ Stop Training", type="secondary"):
+                    try:
+                        if process is not None:
+                            process.terminate()
+                        st.session_state.training_active = False
+                        # Clean up process reference
+                        if hasattr(st.session_state, 'training_process'):
+                            delattr(st.session_state, 'training_process')
+                        st.success("Training stopped successfully")
+                        print(f"\n{'='*60}")
+                        print("⏹️ TRAINING STOPPED BY USER")
+                        print(f"{'='*60}\n")
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"Could not stop training process: {str(e)}")
+            
+            with col2:
+                if st.button("📊 Refresh Status", type="secondary"):
+                    st.rerun()
+            
+            # Console output information
+            st.info("📺 **Real-time training logs are displayed in the console/terminal where you started the GUI.** Check your terminal window to see detailed training progress!")
+            
+            # Special note for continuous training
+            if training_mode == 'continuous':
+                st.info("♾️ **Continuous Training Mode**: This training will run indefinitely. Progress shows recent activity rather than completion percentage. Stop training manually when satisfied with results.")
+            
+            # Auto-refresh option
+            auto_refresh = st.checkbox("Auto-refresh every 10 seconds", value=True)
+            if auto_refresh:
+                import time
+                time.sleep(10)
+                st.rerun()
+        else:
+            # Process has finished, is None, or failed
+            st.session_state.training_active = False
+            
+            # Check if process finished with return code
+            if process is not None:
+                try:
+                    return_code = getattr(process, 'returncode', None)
+                    if return_code is not None:
+                        if return_code == 0:
+                            st.success("🎉 Training completed successfully!")
+                            print(f"\n{'='*60}")
+                            print("🎉 TRAINING COMPLETED SUCCESSFULLY!")
+                            print(f"{'='*60}\n")
+                        else:
+                            st.error(f"❌ Training failed or was interrupted (Exit code: {return_code})")
+                            print(f"\n{'='*60}")
+                            print(f"❌ TRAINING FAILED! Exit code: {return_code}")
+                            print(f"{'='*60}\n")
+                    else:
+                        st.info("🔄 Training process finished (checking status...)")
+                except (AttributeError, OSError):
+                    st.info("🔄 Training process finished (no return code available)")
+            else:
+                # No process reference - check if training is actually running
+                st.warning("⚠️ Training process reference lost. Checking for active training...")
+                try:
+                    if detect_active_training():
+                        st.info("🔄 Training appears to be still running in background")
+                        # Don't reset training_active if we detect it's still running
+                        st.session_state.training_active = True
+                    else:
+                        st.success("✅ No active training detected. Status reset.")
+                except:
+                    st.success("✅ Training status reset.")
+            
+            # Clean up process reference
+            if hasattr(st.session_state, 'training_process'):
+                delattr(st.session_state, 'training_process')
+            
+            # Show completion message only if training is actually finished
+            if not st.session_state.training_active:
                 st.info("💡 Check the Models tab to see your newly trained model")
+                st.rerun()
         
         st.divider()
     
@@ -3612,7 +3788,9 @@ def show_live_trading():
     col1, col2, col3, col4 = st.columns(4)
     
     with col1:
-        trade_symbol = st.selectbox("Symbol", ['AAPL', 'MSFT', 'GOOGL', 'AMZN', 'TSLA'])
+        # Get symbols from saved configuration
+        config_symbols = st.session_state.config.get('trading', {}).get('symbols', ['AAPL', 'MSFT', 'GOOGL', 'AMZN', 'TSLA'])
+        trade_symbol = st.selectbox("Symbol", config_symbols)
     
     with col2:
         trade_action = st.selectbox("Action", ['BUY', 'SELL'])
@@ -3888,7 +4066,8 @@ ai-ppo/
             with st.spinner(f"Exporting {export_model}..."):
                 time.sleep(2)  # Simulate export
                 st.success(f"✅ {export_model} exported successfully!")
-                st.info(f"💾 Exported as: {export_model.replace('.pt', f'_exported.{export_format.split(".")[-1][:-1]}')}") 
+                file_extension = export_format.split('.')[-1][:-1]
+                st.info(f"💾 Exported as: {export_model.replace('.pt', f'_exported.{file_extension}')}")
     
     with col2:
         st.markdown("**📥 Import Model**")
